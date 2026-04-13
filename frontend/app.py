@@ -92,12 +92,13 @@ def render_input_page() -> None:
 
 def render_notebook_page() -> None:
     st.subheader("암기장")
-    st.caption("단어를 카드 형태로 보고, 예문 해석은 필요할 때 펼쳐서 확인할 수 있습니다.")
+    st.caption("단어를 먼저 떠올려보고, 뜻과 해석은 필요할 때 펼쳐서 확인할 수 있습니다.")
     view_mode = st.radio(
         "보기",
         ["학습 중 단어", "졸업 단어"],
         horizontal=True,
     )
+    expand_meaning = st.checkbox("뜻 자동 펼치기", value=False)
     only_graduated = view_mode == "졸업 단어"
     words = fetch_words(only_graduated=only_graduated)
     if not words:
@@ -147,7 +148,8 @@ def render_notebook_page() -> None:
                 else:
                     st.error(response.json().get("detail", "단어 삭제 중 오류가 발생했습니다."))
 
-            st.markdown(f"**뜻**  \n{word['meaning']}")
+            with st.expander("뜻 보기", expanded=expand_meaning):
+                st.write(word["meaning"])
             st.markdown(f"**예문**  \n_{word['example']}_")
 
             with st.expander("해석 펼치기"):
