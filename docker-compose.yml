@@ -1,0 +1,32 @@
+services:
+  backend:
+    build:
+      context: ./backend
+    container_name: agentic-voca-backend
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    environment:
+      DATA_DIR: /data
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      OPENAI_WORD_MODEL: ${OPENAI_WORD_MODEL:-gpt-4.1-mini}
+      OPENAI_EMBEDDING_MODEL: ${OPENAI_EMBEDDING_MODEL:-text-embedding-3-small}
+      OPENAI_QUIZ_MODEL: ${OPENAI_QUIZ_MODEL:-gpt-4.1-mini}
+    volumes:
+      - ./backend:/app
+      - ./data:/data
+    ports:
+      - "8000:8000"
+
+  frontend:
+    build:
+      context: ./frontend
+    container_name: agentic-voca-frontend
+    command: streamlit run app.py --server.port=8501 --server.address=0.0.0.0 --server.runOnSave=true
+    environment:
+      BACKEND_URL: http://backend:8000
+      STREAMLIT_SERVER_FILE_WATCHER_TYPE: poll
+    depends_on:
+      - backend
+    volumes:
+      - ./frontend:/app
+    ports:
+      - "8501:8501"
