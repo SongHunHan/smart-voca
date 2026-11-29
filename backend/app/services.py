@@ -1,12 +1,8 @@
 from __future__ import annotations
 
-import json
-import math
 import re
 from datetime import datetime, timezone
 from typing import Any
-
-import networkx as nx
 
 from . import db
 from .openai_client import OpenAIService
@@ -24,8 +20,6 @@ def _example_needs_upgrade(example: str) -> bool:
 def _word_needs_enrichment(word: dict[str, Any]) -> bool:
     return (
         not str(word.get("example_translation", "")).strip()
-        or not str(word.get("concept_label", "")).strip()
-        or not str(word.get("domain_label", "")).strip()
         or _example_needs_upgrade(word["example"])
     )
 
@@ -56,20 +50,13 @@ def import_words(raw_text: str) -> dict[str, Any]:
     if new_words:
         ai = OpenAIService()
         cards = ai.generate_word_cards(new_words)
-        embedding_inputs = [
-            f"{card['word']} | {card['meaning']} | {card['example']}" for card in cards
-        ]
-        embeddings = ai.generate_embeddings(embedding_inputs)
-        for card, embedding in zip(cards, embeddings, strict=True):
+        for card in cards:
             added.append(
                 db.insert_word(
                     word=db.normalize_word(card["word"]),
                     meaning=card["meaning"].strip(),
                     example=card["example"].strip(),
                     example_translation=card["example_translation"].strip(),
-                    concept_label=card["concept_label"].strip(),
-                    domain_label=card["domain_label"].strip(),
-                    embedding=embedding,
                 )
             )
 
@@ -101,8 +88,6 @@ def get_words(include_graduated: bool = False, only_graduated: bool = False) -> 
                 word["id"],
                 card["example"].strip(),
                 card["example_translation"].strip(),
-                card["concept_label"].strip(),
-                card["domain_label"].strip(),
             )
         words = db.list_words(include_graduated=include_graduated, only_graduated=only_graduated)
 
@@ -141,8 +126,6 @@ def get_wrong_notes(include_graduated: bool = False) -> list[dict[str, Any]]:
                 word["id"],
                 card["example"].strip(),
                 card["example_translation"].strip(),
-                card["concept_label"].strip(),
-                card["domain_label"].strip(),
             )
         notes = db.list_wrong_notes(include_graduated=include_graduated)
 
@@ -302,97 +285,3 @@ def grade_quiz_answer(word_id: int, user_answer: str) -> dict[str, Any]:
         "canonical_meaning": word["meaning"],
         "updated_stats": updated,
     }
-
-
-def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
-    dot = sum(a * b for a, b in zip(vec_a, vec_b, strict=True))
-    norm_a = math.sqrt(sum(a * a for a in vec_a))
-    norm_b = math.sqrt(sum(b * b for b in vec_b))
-    if norm_a == 0 or norm_b == 0:
-        return 0.0
-    return dot / (norm_a * norm_b)
-
-
-def get_graph_payload() -> dict[str, Any]:
-    words = get_words()
-    nodes: list[dict[str, Any]] = []
-    vector_map: dict[int, list[float]] = {}
-    links: list[dict[str, Any]] = []
-    graph = nx.Graph()
-    connected_pairs: set[tuple[int, int]] = set()
-    min_similarity = 0.48
-    min_neighbors = 2
-    max_neighbors = 5
-
-    for word in words:
-        attempts = word["correct_count"] + word["wrong_count"]
-        mastery_score = round(word["correct_count"] / attempts, 2) if attempts else None
-        nodes.append(
-            {
-                "id": word["id"],
-                "label": word["word"],
-                "node_type": "word",
-                "meaning": word["meaning"],
-                "quiz_priority": _quiz_priority(word),
-                "correct_count": word["correct_count"],
-                "wrong_count": word["wrong_count"],
-                "attempts": attempts,
-                "mastery_score": mastery_score,
-            }
-        )
-        graph.add_node(word["id"])
-        if word["embedding"]:
-            vector_map[word["id"]] = json.loads(word["embedding"])
-
-    node_ids = list(vector_map.keys())
-    for source_id in node_ids:
-        source_vec = vector_map[source_id]
-        scored_neighbors: list[tuple[float, int]] = []
-        for neighbor_id in node_ids:
-            if neighbor_id == source_id:
-                continue
-            similarity = _cosine_similarity(source_vec, vector_map[neighbor_id])
-            scored_neighbors.append((similarity, neighbor_id))
-
-        scored_neighbors.sort(reverse=True)
-        selected_neighbors: list[tuple[float, int]] = []
-        for rank, (similarity, neighbor_id) in enumerate(scored_neighbors):
-            if rank < min_neighbors:
-                selected_neighbors.append((similarity, neighbor_id))
-                continue
-            if similarity >= min_similarity and len(selected_neighbors) < max_neighbors:
-                selected_neighbors.append((similarity, neighbor_id))
-            if len(selected_neighbors) >= max_neighbors:
-                break
-
-        for similarity, neighbor_id in selected_neighbors:
-            edge_key = tuple(sorted((source_id, neighbor_id)))
-            if edge_key in connected_pairs:
-                continue
-            connected_pairs.add(edge_key)
-            links.append(
-                {
-                    "source": source_id,
-                    "target": neighbor_id,
-                    "weight": round(similarity, 3),
-                    "relation": "similar_to",
-                }
-            )
-            graph.add_edge(source_id, neighbor_id, weight=round(similarity, 3))
-
-    degree_centrality = nx.degree_centrality(graph) if graph.nodes else {}
-    enriched_nodes = [
-        {
-            **node,
-            "degree_centrality": round(degree_centrality.get(node["id"], 0.0), 3),
-        }
-        for node in nodes
-    ]
-    average_similarity = round(sum(link["weight"] for link in links) / len(links), 3) if links else 0.0
-    stats = {
-        "word_count": len(enriched_nodes),
-        "link_count": len(links),
-        "average_similarity": average_similarity,
-    }
-
-    return {"nodes": enriched_nodes, "links": links, "stats": stats}

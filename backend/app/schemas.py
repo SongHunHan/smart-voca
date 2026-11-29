@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -73,7 +73,38 @@ class WrongNoteResponse(BaseModel):
     last_wrong_at: str | None
 
 
-class GraphResponse(BaseModel):
-    nodes: list[dict[str, Any]]
-    links: list[dict[str, Any]]
-    stats: dict[str, Any]
+class ImportSentenceRequest(BaseModel):
+    sentence: str = Field(..., min_length=1, max_length=1000)
+    meaning: str = Field(default="", max_length=2000)
+    category: Literal["일상 영어", "비즈니스 영어", "여행 영어", "기타"] = "일상 영어"
+
+
+class SentenceResponse(BaseModel):
+    id: int
+    sentence: str
+    meaning: str
+    category: str
+    is_graduated: bool
+    graduated_at: str | None
+    created_at: str
+    updated_at: str
+
+
+class ImportSentenceResponse(BaseModel):
+    sentence: SentenceResponse
+    created: bool
+
+
+class StoryTurn(BaseModel):
+    speaker: str
+    text: str
+    translation: str
+    sentence_id: int | None = None
+
+
+class DailyStoryResponse(BaseModel):
+    story_date: str
+    title: str
+    context: str
+    turns: list[StoryTurn]
+    created_at: str
