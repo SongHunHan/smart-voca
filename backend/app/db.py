@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +20,16 @@ def utc_now_iso() -> str:
 
 def ensure_database() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        # Serialize schema changes and keep all migrations in one transaction.
+        conn.execute("BEGIN IMMEDIATE")
+        columns = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(words)").fetchall()
+        }
+        obsolete_columns = {"embedding", "concept_label", "domain_label"} & columns
+        if obsolete_columns:
+            _backup_before_sentence_upgrade()
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS words (
@@ -28,11 +38,8 @@ def ensure_database() -> None:
                 meaning TEXT NOT NULL,
                 example TEXT NOT NULL,
                 example_translation TEXT NOT NULL DEFAULT '',
-                concept_label TEXT NOT NULL DEFAULT '',
-                domain_label TEXT NOT NULL DEFAULT '',
                 is_graduated INTEGER NOT NULL DEFAULT 0,
                 graduated_at TEXT,
-                embedding TEXT,
                 correct_count INTEGER NOT NULL DEFAULT 0,
                 wrong_count INTEGER NOT NULL DEFAULT 0,
                 current_streak INTEGER NOT NULL DEFAULT 0,
@@ -54,20 +61,6 @@ def ensure_database() -> None:
                 ADD COLUMN example_translation TEXT NOT NULL DEFAULT ''
                 """
             )
-        if "concept_label" not in columns:
-            conn.execute(
-                """
-                ALTER TABLE words
-                ADD COLUMN concept_label TEXT NOT NULL DEFAULT ''
-                """
-            )
-        if "domain_label" not in columns:
-            conn.execute(
-                """
-                ALTER TABLE words
-                ADD COLUMN domain_label TEXT NOT NULL DEFAULT ''
-                """
-            )
         if "is_graduated" not in columns:
             conn.execute(
                 """
@@ -82,6 +75,8 @@ def ensure_database() -> None:
                 ADD COLUMN graduated_at TEXT
                 """
             )
+        for column in sorted(obsolete_columns):
+            conn.execute(f"ALTER TABLE words DROP COLUMN {column}")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS quiz_attempts (
@@ -95,17 +90,63 @@ def ensure_database() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sentences (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sentence TEXT NOT NULL,
+                normalized_sentence TEXT NOT NULL UNIQUE,
+                meaning TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT '일상 영어',
+                is_graduated INTEGER NOT NULL DEFAULT 0,
+                graduated_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS daily_stories (
+                story_date TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
         conn.commit()
+
+
+def _backup_before_sentence_upgrade() -> None:
+    backup_dir = DATA_DIR / "backups"
+    backup_path = backup_dir / "voca-before-sentence-upgrade.db"
+    if backup_path.exists():
+        return
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    # Use another read connection: backing up the connection with an active
+    # write transaction would block. BEGIN IMMEDIATE keeps this snapshot stable.
+    with tempfile.NamedTemporaryFile(dir=backup_dir, suffix=".db", delete=False) as file:
+        temporary_path = Path(file.name)
+    try:
+        with sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True) as source:
+            with sqlite3.connect(temporary_path) as destination:
+                source.backup(destination)
+        temporary_path.replace(backup_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 @contextmanager
 def get_conn() -> Iterator[sqlite3.Connection]:
     ensure_database()
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         yield conn
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -132,27 +173,20 @@ def insert_word(
     meaning: str,
     example: str,
     example_translation: str,
-    concept_label: str,
-    domain_label: str,
-    embedding: list[float] | None,
 ) -> dict[str, Any]:
     now = utc_now_iso()
-    embedding_json = json.dumps(embedding) if embedding else None
     with get_conn() as conn:
         cursor = conn.execute(
             """
             INSERT INTO words (
-                word, meaning, example, example_translation, concept_label, domain_label, embedding, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                word, meaning, example, example_translation, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
                 word,
                 meaning,
                 example,
                 example_translation,
-                concept_label,
-                domain_label,
-                embedding_json,
                 now,
                 now,
             ),
@@ -271,8 +305,6 @@ def update_word_example(
     word_id: int,
     example: str,
     example_translation: str,
-    concept_label: str,
-    domain_label: str,
 ) -> dict[str, Any] | None:
     with get_conn() as conn:
         conn.execute(
@@ -280,16 +312,12 @@ def update_word_example(
             UPDATE words
             SET example = ?,
                 example_translation = ?,
-                concept_label = ?,
-                domain_label = ?,
                 updated_at = ?
             WHERE id = ?
             """,
             (
                 example,
                 example_translation,
-                concept_label,
-                domain_label,
                 utc_now_iso(),
                 word_id,
             ),
@@ -339,3 +367,105 @@ def record_quiz_attempt(word_id: int, user_answer: str, is_correct: bool, feedba
         )
         updated = conn.execute("SELECT * FROM words WHERE id = ?", (word_id,)).fetchone()
     return dict(updated) if updated else None
+
+
+def normalize_sentence(raw_sentence: str) -> str:
+    return " ".join(raw_sentence.split()).casefold()
+
+
+def get_existing_sentences(sentences: list[str]) -> dict[str, dict[str, Any]]:
+    normalized = list(dict.fromkeys(normalize_sentence(sentence) for sentence in sentences))
+    if not normalized:
+        return {}
+    placeholders = ",".join("?" for _ in normalized)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM sentences WHERE normalized_sentence IN ({placeholders})",
+            normalized,
+        ).fetchall()
+    return {row["normalized_sentence"]: dict(row) for row in rows}
+
+
+def insert_sentence(sentence: str, meaning: str, category: str = "일상 영어") -> dict[str, Any]:
+    now = utc_now_iso()
+    with get_conn() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO sentences (
+                sentence, normalized_sentence, meaning, category, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (sentence, normalize_sentence(sentence), meaning, category, now, now),
+        )
+        row = conn.execute("SELECT * FROM sentences WHERE id = ?", (cursor.lastrowid,)).fetchone()
+    return dict(row)
+
+
+def list_sentences(
+    include_graduated: bool = False,
+    only_graduated: bool = False,
+) -> list[dict[str, Any]]:
+    where_clause = ""
+    if only_graduated:
+        where_clause = "WHERE is_graduated = 1"
+    elif not include_graduated:
+        where_clause = "WHERE is_graduated = 0"
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM sentences {where_clause} ORDER BY created_at ASC, id ASC"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_sentence_by_id(sentence_id: int) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM sentences WHERE id = ?", (sentence_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def update_sentence_graduation(sentence_id: int, is_graduated: bool) -> dict[str, Any] | None:
+    now = utc_now_iso()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE sentences
+            SET is_graduated = ?, graduated_at = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (int(is_graduated), now if is_graduated else None, now, sentence_id),
+        )
+        row = conn.execute("SELECT * FROM sentences WHERE id = ?", (sentence_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def delete_sentence(sentence_id: int) -> bool:
+    with get_conn() as conn:
+        cursor = conn.execute("DELETE FROM sentences WHERE id = ?", (sentence_id,))
+    return cursor.rowcount > 0
+
+
+def _daily_story_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        **json.loads(row["payload"]),
+        "story_date": row["story_date"],
+        "created_at": row["created_at"],
+    }
+
+
+def get_daily_story(story_date: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM daily_stories WHERE story_date = ?", (story_date,)).fetchone()
+    return _daily_story_from_row(row) if row else None
+
+
+def save_daily_story(story_date: str, payload: dict[str, Any]) -> dict[str, Any]:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO daily_stories (story_date, payload, created_at)
+            VALUES (?, ?, ?) ON CONFLICT(story_date) DO NOTHING
+            """,
+            (story_date, json.dumps(payload, ensure_ascii=False), utc_now_iso()),
+        )
+        row = conn.execute("SELECT * FROM daily_stories WHERE story_date = ?", (story_date,)).fetchone()
+    return _daily_story_from_row(row)

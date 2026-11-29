@@ -1,24 +1,45 @@
 from __future__ import annotations
 
+import asyncio
+import logging
+from contextlib import asynccontextmanager, suppress
+
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import db, services
+from . import db, sentence_services, services
+from .story_scheduler import daily_story_loop
 from .schemas import (
-    GraphResponse,
+    DailyStoryResponse,
+    ImportSentenceRequest,
+    ImportSentenceResponse,
     ImportWordsRequest,
     ImportWordsResponse,
     QuizAnswerRequest,
     QuizAnswerResponse,
     QuizWordResponse,
+    SentenceResponse,
     UpdateGraduationRequest,
     WordResponse,
     WrongNoteResponse,
 )
 
-db.ensure_database()
+logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Agentic Voca API", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db.ensure_database()
+    story_task = asyncio.create_task(daily_story_loop())
+    try:
+        yield
+    finally:
+        story_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await story_task
+
+
+app = FastAPI(title="Agentic Voca API", version="0.2.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -101,7 +122,57 @@ def answer_quiz(request: QuizAnswerRequest) -> QuizAnswerResponse:
     return QuizAnswerResponse(**result)
 
 
-@app.get("/api/graph", response_model=GraphResponse)
-def graph() -> GraphResponse:
-    payload = services.get_graph_payload()
-    return GraphResponse(**payload)
+@app.post("/api/sentences/import", response_model=ImportSentenceResponse)
+def import_sentence(request: ImportSentenceRequest) -> ImportSentenceResponse:
+    try:
+        payload = sentence_services.import_sentence(
+            request.sentence, request.meaning, request.category
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Sentence import failed")
+        raise HTTPException(
+            status_code=502, detail="문장을 저장하지 못했습니다. 한국어 뜻을 직접 입력하거나 잠시 후 다시 시도해주세요."
+        ) from exc
+    return ImportSentenceResponse(**payload)
+
+
+@app.get("/api/sentences", response_model=list[SentenceResponse])
+def list_sentences(
+    include_graduated: bool = Query(False),
+    only_graduated: bool = Query(False),
+) -> list[SentenceResponse]:
+    return [
+        SentenceResponse(**sentence)
+        for sentence in db.list_sentences(include_graduated, only_graduated)
+    ]
+
+
+@app.patch("/api/sentences/{sentence_id}/graduation", response_model=SentenceResponse)
+def update_sentence_graduation(
+    sentence_id: int, request: UpdateGraduationRequest
+) -> SentenceResponse:
+    sentence = db.update_sentence_graduation(sentence_id, request.is_graduated)
+    if sentence is None:
+        raise HTTPException(status_code=404, detail="문장을 찾을 수 없습니다.")
+    return SentenceResponse(**sentence)
+
+
+@app.delete("/api/sentences/{sentence_id}")
+def delete_sentence(sentence_id: int) -> dict[str, bool]:
+    if not db.delete_sentence(sentence_id):
+        raise HTTPException(status_code=404, detail="문장을 찾을 수 없습니다.")
+    return {"deleted": True}
+
+
+@app.get("/api/stories/today", response_model=DailyStoryResponse | None)
+def today_story() -> DailyStoryResponse | None:
+    try:
+        story = sentence_services.get_daily_story()
+    except Exception as exc:
+        logger.exception("Today's story could not be loaded")
+        raise HTTPException(
+            status_code=502, detail="오늘의 스토리를 준비하지 못했습니다. 잠시 후 다시 시도해주세요."
+        ) from exc
+    return DailyStoryResponse(**story) if story else None

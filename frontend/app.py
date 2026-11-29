@@ -2,30 +2,24 @@ from __future__ import annotations
 
 import os
 
-import networkx as nx
 import pandas as pd
-import plotly.graph_objects as go
 import requests
 import streamlit as st
 
+from pronunciation import render_pronunciation_button
+
 BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
 TIMEOUT = 60
-NODE_COLORS = {
-    "word": "#1d4ed8",
-}
-EDGE_COLORS = {
-    "similar_to": "rgba(59, 130, 246, 0.35)",
-}
 
 st.set_page_config(page_title="Agentic Voca", page_icon="📚", layout="wide")
 
 
-def api_get(path: str) -> requests.Response:
-    return requests.get(f"{BACKEND_URL}{path}", timeout=TIMEOUT)
+def api_get(path: str, timeout: int = TIMEOUT) -> requests.Response:
+    return requests.get(f"{BACKEND_URL}{path}", timeout=timeout)
 
 
-def api_post(path: str, payload: dict) -> requests.Response:
-    return requests.post(f"{BACKEND_URL}{path}", json=payload, timeout=TIMEOUT)
+def api_post(path: str, payload: dict, timeout: int = TIMEOUT) -> requests.Response:
+    return requests.post(f"{BACKEND_URL}{path}", json=payload, timeout=timeout)
 
 
 def api_patch(path: str, payload: dict) -> requests.Response:
@@ -50,8 +44,16 @@ def fetch_wrong_notes(include_graduated: bool = False) -> list[dict]:
     return response.json()
 
 
+def api_error_message(response: requests.Response, fallback: str) -> str:
+    try:
+        detail = response.json().get("detail")
+    except (ValueError, AttributeError):
+        return fallback
+    return detail if isinstance(detail, str) and detail else fallback
+
+
 def render_input_page() -> None:
-    st.subheader("영단어 입력")
+    st.subheader("단어 입력")
     st.caption("쉼표, 공백, 줄바꿈으로 여러 단어를 한 번에 넣을 수 있습니다.")
     raw_text = st.text_area(
         "단어 입력",
@@ -62,7 +64,7 @@ def render_input_page() -> None:
         if not raw_text.strip():
             st.warning("단어를 입력해주세요.")
             return
-        with st.spinner("뜻, 예문, 임베딩을 생성하고 있습니다..."):
+        with st.spinner("뜻과 예문을 생성하고 있습니다..."):
             response = api_post("/api/words/import", {"raw_text": raw_text})
         if response.ok:
             payload = response.json()
@@ -91,8 +93,8 @@ def render_input_page() -> None:
 
 
 def render_notebook_page() -> None:
-    st.subheader("암기장")
-    st.caption("단어를 먼저 떠올려보고, 뜻과 해석은 필요할 때 펼쳐서 확인할 수 있습니다.")
+    st.subheader("단어 암기장")
+    st.caption("단어를 먼저 떠올려보고, 듣기 버튼으로 발음을 듣거나 뜻과 해석을 펼쳐서 확인할 수 있습니다.")
     view_mode = st.radio(
         "보기",
         ["학습 중 단어", "졸업 단어"],
@@ -112,9 +114,11 @@ def render_notebook_page() -> None:
 
     for index, word in enumerate(words, start=1):
         with st.container(border=True):
-            header_col, graduate_col, delete_col = st.columns([7, 2, 2])
+            header_col, listen_col, graduate_col, delete_col = st.columns([5, 2, 2, 2])
             with header_col:
                 st.markdown(f"### {index}. {word['word']}")
+            with listen_col:
+                render_pronunciation_button(word["word"])
             with graduate_col:
                 graduation_clicked = st.button(
                     "복귀" if word["is_graduated"] else "졸업",
@@ -212,13 +216,15 @@ def render_wrong_notes_page() -> None:
 
 
 def render_quiz_page() -> None:
-    st.subheader("퀴즈")
+    st.subheader("단어 퀴즈")
     st.caption("단어를 보고 뜻을 입력해보세요. 정오답 결과는 다음 출제 우선순위에 반영됩니다.")
 
     if "quiz_word" not in st.session_state:
         st.session_state.quiz_word = None
     if "quiz_result" not in st.session_state:
         st.session_state.quiz_result = None
+    if "quiz_question_index" not in st.session_state:
+        st.session_state.quiz_question_index = 0
 
     if st.session_state.quiz_word is None:
         response = api_get("/api/quiz/next")
@@ -237,7 +243,11 @@ def render_quiz_page() -> None:
     )
 
     with st.form("quiz_form", clear_on_submit=False):
-        user_answer = st.text_input("뜻 입력", placeholder="예: 안녕, 인사")
+        user_answer = st.text_input(
+            "뜻 입력",
+            placeholder="예: 안녕, 인사",
+            key=f"quiz_answer_{st.session_state.quiz_question_index}",
+        )
         submitted = st.form_submit_button("정답 확인", use_container_width=True)
 
     if submitted:
@@ -266,292 +276,196 @@ def render_quiz_page() -> None:
             response.raise_for_status()
             st.session_state.quiz_word = response.json()
             st.session_state.quiz_result = None
+            st.session_state.quiz_question_index += 1
             st.rerun()
 
 
-def build_graph_figure(payload: dict) -> go.Figure | None:
-    return _build_graph_figure(payload, highlighted_node_id=None)
-
-
-def _build_graph_figure(payload: dict, highlighted_node_id: int | None) -> go.Figure | None:
-    if not payload["nodes"]:
-        return None
-
-    graph = nx.Graph()
-    for node in payload["nodes"]:
-        graph.add_node(
-            node["id"],
-            label=node["label"],
-            node_type=node["node_type"],
-            meaning=node.get("meaning", ""),
-            wrong_count=node.get("wrong_count", 0),
-            correct_count=node.get("correct_count", 0),
-            quiz_priority=node.get("quiz_priority", 0),
-            degree_centrality=node["degree_centrality"],
-            mastery_score=node.get("mastery_score"),
-            attempts=node.get("attempts", 0),
+def render_sentence_input_page() -> None:
+    st.subheader("문장 입력")
+    st.caption("암기할 영어 문장을 하나씩 저장하세요. 한국어 뜻을 비워두면 자동으로 번역합니다.")
+    with st.form("sentence_input_form", clear_on_submit=False):
+        sentence = st.text_area(
+            "영어 문장",
+            placeholder="Could you recommend a good restaurant nearby?",
+            height=120,
+            max_chars=1000,
         )
-    for link in payload["links"]:
-        graph.add_edge(
-            link["source"],
-            link["target"],
-            weight=link["weight"],
-            relation=link["relation"],
+        meaning = st.text_area(
+            "한국어 뜻 (선택)",
+            placeholder="근처에 좋은 식당을 추천해 주시겠어요?",
+            height=100,
+            max_chars=2000,
         )
+        category = st.selectbox("분류", ["일상 영어", "비즈니스 영어", "여행 영어", "기타"])
+        submitted = st.form_submit_button("문장 저장", type="primary", use_container_width=True)
 
-    positions = nx.spring_layout(graph, seed=7, weight="weight", k=1.1)
-    word_priority_values = [
-        data["quiz_priority"]
-        for _, data in graph.nodes(data=True)
-        if data["node_type"] == "word"
-    ]
-    min_priority = min(word_priority_values) if word_priority_values else 0
-    max_priority = max(word_priority_values) if word_priority_values else 1
-    priority_span = max(max_priority - min_priority, 1)
-    highlighted_neighbors = (
-        set(graph.neighbors(highlighted_node_id))
-        if highlighted_node_id is not None and highlighted_node_id in graph
-        else set()
-    )
-
-    edge_traces: list[go.Scatter] = []
-    for source, target, attributes in graph.edges(data=True):
-        x0, y0 = positions[source]
-        x1, y1 = positions[target]
-        similarity = attributes["weight"]
-        relation = attributes["relation"]
-        is_highlighted_edge = highlighted_node_id is not None and (
-            source == highlighted_node_id or target == highlighted_node_id
-        )
-        edge_traces.append(
-            go.Scatter(
-                x=[x0, x1, None],
-                y=[y0, y1, None],
-                mode="lines",
-                line={
-                    "width": max(1.2, similarity * 4.8) if is_highlighted_edge else max(0.8, similarity * 3.4),
-                    "color": "rgba(245, 158, 11, 0.95)"
-                    if is_highlighted_edge
-                    else EDGE_COLORS.get(relation, "rgba(100, 116, 139, 0.18)"),
-                },
-                hoverinfo="text",
-                text=[f"{relation} · strength {similarity:.3f}"] * 2 + [None],
-                showlegend=False,
-            )
-        )
-
-    node_x: list[float] = []
-    node_y: list[float] = []
-    node_text: list[str] = []
-    node_color: list[str] = []
-    node_opacity: list[float] = []
-    node_size: list[float] = []
-    node_labels: list[str] = []
-    word_node_count = sum(1 for _, data in graph.nodes(data=True) if data["node_type"] == "word")
-    for node_id, attributes in graph.nodes(data=True):
-        x, y = positions[node_id]
-        node_x.append(x)
-        node_y.append(y)
-        node_type = attributes["node_type"]
-        if highlighted_node_id is None:
-            node_color.append(NODE_COLORS.get(node_type, "#475569"))
-            node_opacity.append(0.95)
-        elif node_id == highlighted_node_id:
-            node_color.append("#f59e0b")
-            node_opacity.append(1.0)
-        elif node_id in highlighted_neighbors:
-            node_color.append("#0f766e")
-            node_opacity.append(0.98)
-        else:
-            node_color.append("#cbd5e1")
-            node_opacity.append(0.35)
-        normalized_priority = (attributes["quiz_priority"] - min_priority) / priority_span
-        base_size = 16 + normalized_priority * 10
-        if node_id == highlighted_node_id:
-            node_size.append(base_size + 8)
-        elif node_id in highlighted_neighbors:
-            node_size.append(base_size + 4)
-        else:
-            node_size.append(base_size)
-        show_label = word_node_count <= 28 or node_id == highlighted_node_id or node_id in highlighted_neighbors
-        node_labels.append(attributes["label"] if show_label else "")
-        mastery_label = (
-            f"{attributes['mastery_score'] * 100:.0f}%"
-            if attributes["mastery_score"] is not None
-            else "미응시"
-        )
-        node_text.append(
-            "<br>".join(
-                [
-                    f"<b>{attributes['label']}</b>",
-                    f"뜻: {attributes['meaning']}",
-                    f"정답 {attributes['correct_count']} / 오답 {attributes['wrong_count']}",
-                    f"풀이 수 {attributes['attempts']}",
-                    f"복습 우선순위 {attributes['quiz_priority']}",
-                    f"중심성 {attributes['degree_centrality']}",
-                    f"숙련도 {mastery_label}",
-                ]
-            )
-        )
-
-    node_trace = go.Scatter(
-        x=node_x,
-        y=node_y,
-        mode="markers+text",
-        text=node_labels,
-        customdata=[node_id for node_id, _ in graph.nodes(data=True)],
-        textposition="top center",
-        textfont={"color": "#0f172a", "size": 12},
-        hovertext=node_text,
-        hoverinfo="text",
-        marker={
-            "size": node_size,
-            "color": node_color,
-            "line": {"width": 2, "color": "#e2e8f0"},
-            "opacity": node_opacity,
-        },
-        showlegend=False,
-    )
-
-    return go.Figure(
-        data=[*edge_traces, node_trace],
-        layout=go.Layout(
-            title="Semantic Vocabulary Graph",
-            showlegend=False,
-            margin={"l": 20, "r": 20, "t": 60, "b": 20},
-            xaxis={"showgrid": False, "zeroline": False, "visible": False},
-            yaxis={"showgrid": False, "zeroline": False, "visible": False},
-            plot_bgcolor="#f8fafc",
-            paper_bgcolor="#f8fafc",
-            hoverlabel={"bgcolor": "#ffffff", "font_color": "#0f172a"},
-            font={"color": "#0f172a"},
-        ),
-    )
-
-
-def _build_neighbor_table(payload: dict, highlighted_node_id: int) -> pd.DataFrame:
-    node_map = {node["id"]: node for node in payload["nodes"]}
-    neighbor_rows: list[dict[str, object]] = []
-    for link in payload["links"]:
-        if link["source"] == highlighted_node_id:
-            neighbor = node_map.get(link["target"])
-        elif link["target"] == highlighted_node_id:
-            neighbor = node_map.get(link["source"])
-        else:
-            continue
-
-        if not neighbor:
-            continue
-        neighbor_rows.append(
-            {
-                "연결 단어": neighbor["label"],
-                "뜻": neighbor.get("meaning"),
-                "유사도": link["weight"],
-                "복습 우선순위": neighbor.get("quiz_priority"),
-            }
-        )
-
-    if not neighbor_rows:
-        return pd.DataFrame(columns=["연결 단어", "뜻", "유사도", "복습 우선순위"])
-    return pd.DataFrame(neighbor_rows).sort_values(by="유사도", ascending=False)
-
-
-def render_graph_page() -> None:
-    st.subheader("Graph")
-    st.caption("비슷한 뜻과 맥락을 가진 단어끼리 연결한 단순 의미 그래프입니다.")
-    response = api_get("/api/graph")
-    response.raise_for_status()
-    payload = response.json()
-
-    if not payload["nodes"]:
-        st.info("그래프를 그릴 단어가 없습니다.")
+    if not submitted:
+        return
+    if not sentence.strip():
+        st.warning("영어 문장을 입력해주세요.")
         return
 
-    stats = payload["stats"]
-    metric_columns = st.columns(3)
-    metric_columns[0].metric("단어 수", stats["word_count"])
-    metric_columns[1].metric("연결 수", stats["link_count"])
-    metric_columns[2].metric("평균 유사도", stats["average_similarity"])
-
-    if "selected_graph_node_id" not in st.session_state:
-        st.session_state.selected_graph_node_id = None
-
-    selected_node_id = st.session_state.selected_graph_node_id
-
-    figure = _build_graph_figure(payload, highlighted_node_id=selected_node_id)
-    if figure is None:
-        st.info("그래프를 준비하지 못했습니다.")
+    try:
+        with st.spinner("문장을 저장하고 있습니다..."):
+            response = api_post(
+                "/api/sentences/import",
+                {"sentence": sentence, "meaning": meaning, "category": category},
+                timeout=120,
+            )
+        if not response.ok:
+            st.error(api_error_message(response, "문장 저장 중 오류가 발생했습니다."))
+            return
+        payload = response.json()
+    except requests.RequestException:
+        st.error("문장을 저장하지 못했습니다. 서버 연결을 확인한 뒤 다시 시도해주세요.")
         return
-    st.caption("노드를 클릭하면 연결된 단어를 강조해서 보여줍니다.")
-    event = st.plotly_chart(
-        figure,
-        use_container_width=True,
-        key="semantic_graph",
-        on_select="rerun",
-        selection_mode="points",
-    )
 
-    clicked_node_id = None
-    for point in event.selection.get("points", []) if event else []:
-        customdata = point.get("customdata")
-        if customdata is None:
-            continue
-        clicked_node_id = customdata
-        break
-
-    if clicked_node_id is not None and clicked_node_id != st.session_state.selected_graph_node_id:
-        st.session_state.selected_graph_node_id = clicked_node_id
-        st.rerun()
-
-    action_columns = st.columns([2, 8])
-    with action_columns[0]:
-        if st.button("선택 해제", use_container_width=True):
-            st.session_state.selected_graph_node_id = None
-            st.rerun()
-
-    if selected_node_id is None:
-        st.caption("노드가 가까울수록 의미나 사용 맥락이 비슷합니다.")
+    if payload["created"]:
+        st.success("문장을 저장했습니다. 문장 암기장에서 학습할 수 있습니다.")
     else:
-        st.caption("주황색은 선택한 단어, 초록색은 직접 연결된 단어입니다.")
-        neighbor_frame = _build_neighbor_table(payload, selected_node_id)
-        st.dataframe(neighbor_frame, use_container_width=True, hide_index=True)
+        st.info("이미 저장된 문장입니다. 문장 암기장에서 확인해주세요.")
+    with st.container(border=True):
+        st.text(payload["sentence"]["sentence"])
+        st.write(payload["sentence"]["meaning"])
 
-    node_frame = pd.DataFrame(
-        [
-            {
-                "단어": node["label"],
-                "뜻": node.get("meaning"),
-                "복습 우선순위": node.get("quiz_priority"),
-                "중심성": node["degree_centrality"],
-            }
-            for node in payload["nodes"]
-        ]
-    ).sort_values(by=["복습 우선순위", "중심성"], ascending=[False, False])
 
-    with st.expander("그래프 상세 데이터"):
-        st.dataframe(node_frame, use_container_width=True, hide_index=True)
+def render_sentence_notebook_page() -> None:
+    st.subheader("문장 암기장")
+    st.caption("한국어 뜻을 보고 영어 문장을 떠올린 뒤, 영어를 펼쳐 확인해보세요. 외운 문장은 졸업할 수 있습니다.")
+    view_mode = st.radio(
+        "보기",
+        ["학습 중 문장", "졸업 문장"],
+        horizontal=True,
+        key="sentence_view_mode",
+    )
+    expand_english = st.checkbox("영어 자동 펼치기", value=False, key="sentence_expand_english")
+    only_graduated = view_mode == "졸업 문장"
+    query = f"/api/sentences?include_graduated=false&only_graduated={'true' if only_graduated else 'false'}"
+    try:
+        response = api_get(query)
+        if not response.ok:
+            st.error(api_error_message(response, "문장 목록을 불러오지 못했습니다."))
+            return
+        sentences = response.json()
+    except requests.RequestException:
+        st.error("문장 목록을 불러오지 못했습니다. 서버 연결을 확인해주세요.")
+        return
+
+    if not sentences:
+        st.info("아직 졸업 처리한 문장이 없습니다." if only_graduated else "문장 입력 메뉴에서 영어 문장을 먼저 저장해주세요.")
+        return
+
+    st.caption(f"총 {len(sentences)}개 문장")
+    for index, sentence in enumerate(sentences, start=1):
+        with st.container(border=True):
+            st.caption(f"{index}. {sentence['category']}")
+            st.text(sentence["meaning"])
+            listen_col, graduate_col, delete_col, _ = st.columns([2, 2, 2, 5])
+            with listen_col:
+                render_pronunciation_button(sentence["sentence"])
+            with graduate_col:
+                graduation_clicked = st.button(
+                    "복귀" if sentence["is_graduated"] else "졸업",
+                    key=f"graduate-sentence-{sentence['id']}",
+                    use_container_width=True,
+                )
+            with delete_col:
+                delete_clicked = st.button(
+                    "삭제", key=f"delete-sentence-{sentence['id']}", use_container_width=True
+                )
+            try:
+                if graduation_clicked:
+                    response = api_patch(
+                        f"/api/sentences/{sentence['id']}/graduation",
+                        {"is_graduated": not sentence["is_graduated"]},
+                    )
+                    if response.ok:
+                        st.rerun()
+                    st.error(api_error_message(response, "졸업 상태를 변경하지 못했습니다."))
+                if delete_clicked:
+                    response = api_delete(f"/api/sentences/{sentence['id']}")
+                    if response.ok:
+                        st.rerun()
+                    st.error(api_error_message(response, "문장을 삭제하지 못했습니다."))
+            except requests.RequestException:
+                st.error("변경 사항을 저장하지 못했습니다. 서버 연결을 확인한 뒤 다시 시도해주세요.")
+
+            with st.expander("영어 보기", expanded=expand_english):
+                st.text(sentence["sentence"])
+
+
+@st.fragment(run_every="60s")
+def render_daily_story() -> None:
+    try:
+        with st.spinner("오늘의 스토리를 준비하고 있습니다..."):
+            response = api_get("/api/stories/today", timeout=120)
+        if not response.ok:
+            st.error(api_error_message(response, "스토리를 준비하지 못했습니다. 잠시 후 다시 시도해주세요."))
+            return
+        story = response.json()
+    except requests.RequestException:
+        st.error("스토리를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.")
+        return
+
+    if not story:
+        st.info("학습 중 문장이 2개 이상 필요합니다. 문장 입력 메뉴에서 문장을 저장해주세요.")
+        return
+
+    st.caption(f"{story['story_date']} · 한국 시간(KST) 기준 오늘의 스토리")
+    st.text(story["title"])
+    st.text(story["context"])
+    speakers = list(dict.fromkeys(turn["speaker"] for turn in story["turns"]))
+    target_index = 0
+    for index, turn in enumerate(story["turns"]):
+        role = "user" if speakers.index(turn["speaker"]) % 2 == 0 else "assistant"
+        with st.chat_message(role):
+            st.text(turn["speaker"])
+            if turn["sentence_id"] is not None:
+                target_index += 1
+                st.caption(f"암기 문장 {target_index} · 한국어 뜻을 보고 영어 문장을 떠올려보세요.")
+                st.write(turn["translation"])
+                revealed = st.toggle(
+                    "문장 보기",
+                    key=f"story-reveal-{story['story_date']}-{index}",
+                    help="켜면 영어 문장이 보이고, 끄면 다시 가려집니다.",
+                )
+                if revealed:
+                    st.text(turn["text"])
+                    listen_col, _ = st.columns([2, 8])
+                    with listen_col:
+                        render_pronunciation_button(turn["text"])
+            else:
+                st.text(turn["text"])
+                with st.expander("해석 보기"):
+                    st.write(turn["translation"])
+
+
+def render_story_quiz_page() -> None:
+    st.subheader("스토리 퀴즈")
+    st.caption("저장한 문장이 들어간 대화를 읽어보세요. 가려진 문장은 클릭해서 확인하고 다시 숨길 수 있습니다.")
+    st.caption("한국 시간(KST)으로 매일 새로운 스토리를 준비합니다. 같은 날에는 같은 스토리로 복습합니다.")
+    render_daily_story()
 
 
 def main() -> None:
     st.title("Agentic Voca")
-    st.write("입력한 영단어를 저장하고, 암기장과 퀴즈, 의미 그래프로 학습하는 앱입니다.")
-
-    page = st.sidebar.radio(
-        "메뉴",
-        ["암기장", "오답노트", "단어 입력", "퀴즈", "Graph"],
-        index=0,
-    )
-
-    if page == "암기장":
-        render_notebook_page()
-    elif page == "오답노트":
-        render_wrong_notes_page()
-    elif page == "단어 입력":
-        render_input_page()
-    elif page == "퀴즈":
-        render_quiz_page()
-    else:
-        render_graph_page()
+    st.write("영단어와 영어 문장을 저장하고, 암기장과 퀴즈로 학습하는 앱입니다.")
+    pages = {
+        "단어 암기장": render_notebook_page,
+        "단어 퀴즈": render_quiz_page,
+        "문장 암기장": render_sentence_notebook_page,
+        "스토리 퀴즈": render_story_quiz_page,
+        "단어 입력": render_input_page,
+        "문장 입력": render_sentence_input_page,
+        "오답노트": render_wrong_notes_page,
+    }
+    page = st.sidebar.radio("메뉴", list(pages), index=0)
+    try:
+        pages[page]()
+    except requests.Timeout:
+        st.error("서버 응답이 지연되고 있습니다. 잠시 후 다시 시도해주세요.")
+    except requests.RequestException:
+        st.error("서버에 연결하지 못했습니다. 잠시 후 다시 시도해주세요.")
 
 
 if __name__ == "__main__":

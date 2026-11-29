@@ -7,9 +7,9 @@ services:
     environment:
       DATA_DIR: /data
       OPENAI_API_KEY: ${OPENAI_API_KEY}
-      OPENAI_WORD_MODEL: ${OPENAI_WORD_MODEL:-gpt-4.1-mini}
-      OPENAI_EMBEDDING_MODEL: ${OPENAI_EMBEDDING_MODEL:-text-embedding-3-small}
-      OPENAI_QUIZ_MODEL: ${OPENAI_QUIZ_MODEL:-gpt-4.1-mini}
+      OPENAI_WORD_MODEL: ${OPENAI_WORD_MODEL:-gpt-6-luna}
+      OPENAI_QUIZ_MODEL: ${OPENAI_QUIZ_MODEL:-gpt-6-luna}
+      OPENAI_STORY_MODEL: ${OPENAI_STORY_MODEL:-gpt-6-luna}
     volumes:
       - ./backend:/app
       - ./data:/data

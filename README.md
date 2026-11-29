@@ -1,91 +1,72 @@
 # Smart Voca
 
-AI를 활용해 영단어를 정리하고, 퀴즈와 오답노트로 복습할 수 있는 영어 단어 암기 앱입니다.
+영단어와 직접 입력한 영어 문장을 저장하고, 단어 퀴즈와 매일 새로운 대화형 스토리로 복습하는 영어 학습 앱입니다.
 
 `Streamlit + FastAPI + OpenAI API + SQLite + Docker Compose`로 구성했습니다.
 
-## 화면 예시
+## 메뉴
 
-<p align="center">
-  <img src="docs/images/notebook-sample.png" alt="암기장 샘플" width="32%" />
-  <img src="docs/images/quiz-sample.png" alt="퀴즈 샘플" width="32%" />
-  <img src="docs/images/graph-sample.png" alt="그래프 샘플" width="32%" />
-</p>
+1. **단어 암기장** — 단어·뜻·예문·해석 확인, 발음 듣기, 졸업/복귀
+2. **단어 퀴즈** — 뜻 입력과 채점, 정답·오답 기록, 다음 문제에서 입력 초기화
+3. **문장 암기장** — 영어 문장·한국어 뜻 확인, 문장 듣기, 졸업/복귀
+4. **스토리 퀴즈** — 저장한 문장을 포함한 일일 대화, 가려진 문장을 클릭해 확인
+5. **단어 입력** — 공백·쉼표·줄바꿈으로 여러 단어 입력, 뜻과 예문 자동 생성
+6. **문장 입력** — 영어 문장과 선택적인 한국어 뜻 입력, 일상/비즈니스/여행/기타 분류
+7. **오답노트** — 틀린 단어와 최근 답안·피드백 복습
 
-## 주요 기능
+## 문장 학습
 
-- 공백, 쉼표, 줄바꿈으로 여러 단어 한 번에 입력
-- 뜻, 예문, 예문 해석 자동 생성
-- 카드형 암기장
-- 정답/오답 기록이 남는 퀴즈
-- 틀린 단어만 다시 보는 오답노트
-- 외운 단어를 숨겨두는 `졸업 / 복귀`
-- 의미가 비슷한 단어를 보는 그래프
-- SQLite 기반 로컬 영속 저장
+`문장 입력`에서 영어 문장을 하나씩 저장합니다. 대소문자와 문장부호는 유지하며, 불필요한 공백은 정리합니다. 한국어 뜻을 비워두면 AI가 번역하고, 직접 입력하면 그대로 저장합니다. 대소문자·공백만 다른 문장은 중복 저장하지 않습니다.
 
-## 사용 흐름
+`문장 암기장`에서는 한국어 뜻을 먼저 보고, `영어 보기`를 펼쳐 영어 문장을 확인합니다. `영어 자동 펼치기`로 모든 영어 문장을 표시하거나 `🔊 듣기`로 영어 문장 전체를 들을 수 있습니다. 단어 암기장과 동일하게 학습 중/졸업 목록을 전환하고, 졸업·복귀·삭제할 수 있습니다. 음성은 브라우저와 기기의 영어 음성을 사용합니다.
 
-1. 영단어를 입력합니다
-2. 암기장에서 뜻과 예문을 읽습니다
-3. 퀴즈로 뜻을 확인합니다
-4. 오답노트로 틀린 단어를 다시 봅니다
-5. 충분히 외운 단어는 졸업 처리합니다
+## 일일 스토리 퀴즈
 
-## 기술 스택
-
-- Frontend: Streamlit
-- Backend: FastAPI
-- AI: OpenAI API
-- Storage: SQLite
-- Infra: Docker Compose
+- 학습 중인 문장을 **2개 이상** 저장하면 사용할 수 있습니다.
+- 매일 최대 5개 후보 문장 중 한 상황에 자연스럽게 어울리는 2~5개를 골라 두 명 이상의 화자가 등장하는 대화를 생성합니다. 화자의 역할과 사건의 원인·결과를 유지하고, 맞지 않는 문장은 억지로 끼워 넣지 않습니다.
+- 선택한 영어 문장을 원문 그대로 포함하고, 학습 문장은 처음에 숨겨둡니다. 한국어 뜻과 앞뒤 대화를 보고 떠올린 다음 `문장 보기`를 켜서 확인하고 들을 수 있습니다.
+- **한국 시간(KST, UTC+9) 날짜당 한 편**을 DB에 저장합니다. 새로고침이나 서버 재시작으로 같은 날의 스토리가 바뀌지 않습니다.
+- 백엔드가 실행 중이면 시작 시와 매일 KST 자정에 생성합니다. 문장이 부족하면 1분마다 준비 여부를 확인하고, 생성 실패 시 5분 뒤 재시도합니다. 서버가 꺼져 있었다면 다시 실행하거나 페이지를 열 때 오늘의 스토리를 준비합니다.
+- 열린 스토리 화면은 1분마다 오늘의 스토리를 확인합니다. 날짜가 바뀌면 문장도 다시 가려집니다.
+- 생성 시점의 문장과 뜻을 저장한 스냅샷이므로, 생성 후 추가·졸업·삭제한 문장은 그날 스토리를 변경하지 않습니다. 다음 스토리부터 반영됩니다.
 
 ## 빠른 시작
 
 ```bash
 cp .env.example .env
-docker compose up --build
+# .env에 OPENAI_API_KEY 설정
+docker compose up --build -d
 ```
 
-접속 주소:
-
-- 앱: `http://localhost:8501`
-- API 문서: `http://localhost:8000/docs`
+- 앱: [http://localhost:8501](http://localhost:8501)
+- API 문서: [http://localhost:8000/docs](http://localhost:8000/docs)
 
 ## 환경 변수
 
 ```env
 OPENAI_API_KEY=your_openai_api_key
-OPENAI_WORD_MODEL=gpt-4.1-mini
-OPENAI_EMBEDDING_MODEL=text-embedding-3-small
-OPENAI_QUIZ_MODEL=gpt-4.1-mini
+OPENAI_WORD_MODEL=gpt-6-luna
+OPENAI_QUIZ_MODEL=gpt-6-luna
+OPENAI_STORY_MODEL=gpt-6-luna
 ```
 
-## 데이터 저장
+문장 자동 번역에는 단어 모델을, 대화 생성에는 스토리 모델을 사용합니다. 한국어 뜻을 직접 입력한 문장 저장과 브라우저 듣기에는 AI 호출이 필요하지 않습니다.
 
-- 모든 학습 데이터는 `data/voca.db`에 저장됩니다
-- `docker compose down` 후 다시 실행해도 유지됩니다
-- `data/` 폴더는 git에 포함되지 않으므로 개인 학습 데이터는 커밋되지 않습니다
+## 데이터 저장과 업그레이드
 
-## 졸업과 삭제의 차이
+- 학습 데이터는 `data/voca.db`에 저장됩니다. 컨테이너를 재시작해도 유지됩니다.
+- 기존 DB는 시작 시 자동 업그레이드됩니다. 기존 단어의 ID·뜻·예문·졸업 상태와 퀴즈 기록을 보존합니다.
+- 폐기된 그래프 전용 컬럼(임베딩·개념·도메인)은 활성 DB에서 삭제됩니다. 관련 API·화면·AI 생성·의존성도 사용하지 않습니다.
+- 기존 DB의 컬럼을 삭제하기 전에 `data/backups/voca-before-sentence-upgrade.db`에 한 번 백업합니다. 백업에는 변경 전 데이터가 남습니다.
+- `data/`는 Git에서 제외됩니다.
 
-- `졸업`: 학습 목록에서는 숨기지만 기록은 유지합니다
-- `복귀`: 졸업한 단어를 다시 학습 목록으로 되돌립니다
-- `삭제`: 단어와 관련 퀴즈 기록을 완전히 제거합니다
+## 개발 및 검증
 
-## 개발 메모
+소스는 컨테이너에 bind mount되어 저장 시 반영됩니다. 의존성이나 Dockerfile을 바꾸면 `docker compose up --build -d`로 다시 빌드합니다.
 
-- 소스 코드는 컨테이너에 bind mount 되어 바로 반영됩니다
-- FastAPI는 reload 모드로 실행됩니다
-- Streamlit도 저장 시 반영됩니다
-- `requirements.txt` 또는 `Dockerfile`을 바꾸면 다시 빌드해야 합니다
-
-## 프로젝트 구조
-
-```text
-backend/
-  app/
-frontend/
-  app.py
-data/
-docker-compose.yml
+```bash
+docker compose run --rm --no-deps backend python -m unittest discover -s tests -v
+docker compose run --rm --no-deps frontend python -m unittest discover -s tests -v
 ```
+
+검증은 임시 DB와 모의 AI/API 응답을 사용합니다. 기존 데이터 마이그레이션·문장 저장·중복 방지·KST 날짜 전환·스토리 원문 보존·문장 숨김/공개·단어 퀴즈 회귀를 확인합니다.
